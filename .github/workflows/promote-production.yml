@@ -1,0 +1,170 @@
+name: Promote to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      development_run_id:
+        description: Successful Dev CI/CD run ID
+        required: true
+        type: string
+      image_digest:
+        description: Expected immutable sha256 digest
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify development release for promotion
+    if: >-
+      github.repository == 'abhi-jith23/abhi-jith23.github.io' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      vars.PROD_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    outputs:
+      image-reference: ${{ steps.candidate.outputs.reference }}
+      source-commit: ${{ steps.candidate.outputs.commit }}
+      source-tree: ${{ steps.candidate.outputs.tree }}
+      development-service-id: ${{ steps.candidate.outputs.development-service-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Verify the development run and source tree
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEVELOPMENT_RUN_ID: ${{ inputs.development_run_id }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: node scripts/verify-promotion.mjs
+      - name: Verify that GHCR serves the tested image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_REFERENCE: ${{ steps.candidate.outputs.reference }}
+          IMAGE_ID: ${{ steps.candidate.outputs.image-id }}
+          SOURCE_COMMIT: ${{ steps.candidate.outputs.commit }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          test "$(docker buildx imagetools inspect --raw "$IMAGE_REFERENCE" | jq -er '.config.digest')" = "$IMAGE_ID"
+          docker pull --platform linux/amd64 "$IMAGE_REFERENCE"
+          test "$(docker image inspect "$IMAGE_REFERENCE" --format '{{.Id}} {{.Os}}/{{.Architecture}}')" = "$IMAGE_ID linux/amd64"
+          test "$(docker image inspect "$IMAGE_REFERENCE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$SOURCE_COMMIT"
+
+  deploy-production:
+    name: Deploy and verify production
+    needs: verify
+    if: >-
+      github.repository == 'abhi-jith23/abhi-jith23.github.io' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      vars.PROD_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    environment: production
+    concurrency:
+      group: render-production
+      cancel-in-progress: false
+    env:
+      APP_ENV: production
+      GIT_COMMIT: ${{ needs.verify.outputs.source-commit }}
+      IMAGE_REFERENCE: ${{ needs.verify.outputs.image-reference }}
+    steps:
+      - name: Confirm repository owner approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            | jq -e --arg owner "$GITHUB_REPOSITORY_OWNER" '
+              any(.[]; .state == "approved" and .user.login == $owner and
+                any(.environments[]; .name == "production"))
+            '
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Recheck the current main source after approval
+        env:
+          APPROVED_TREE: ${{ needs.verify.outputs.source-tree }}
+        run: |
+          git merge-base --is-ancestor "$GIT_COMMIT" HEAD
+          test "$(git rev-parse 'HEAD^{tree}')" = "$APPROVED_TREE"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Prepare browser smoke tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/production-reports"
+          npm ci --no-audit
+          npx playwright install --with-deps chromium
+      - name: Deploy the verified digest to Render
+        id: render
+        env:
+          APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+          RENDER_API_KEY: ${{ secrets.RENDER_PROD_API_KEY }}
+          RENDER_SERVICE_ID: ${{ vars.RENDER_PROD_SERVICE_ID }}
+          DEVELOPMENT_SERVICE_ID: ${{ needs.verify.outputs.development-service-id }}
+        run: node scripts/deploy-render.mjs
+      - name: Verify deployed website and REST API
+        id: http-smoke
+        env:
+          APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+        run: |
+          # The child shell expands APP_BASE_URL while it retries.
+          # shellcheck disable=SC2016
+          timeout 3m bash -c 'until node scripts/verify-container.mjs "$APP_BASE_URL"; do sleep 10; done' \
+            2>&1 | tee "$RUNNER_TEMP/production-reports/http-smoke.log"
+      - name: Run deployed browser smoke tests
+        id: browser-smoke
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ vars.APP_BASE_URL }}
+          PLAYWRIGHT_JUNIT_OUTPUT_FILE: ${{ runner.temp }}/production-reports/playwright.xml
+        run: |
+          npx playwright test tests/e2e --reporter=list,junit \
+            --output "$RUNNER_TEMP/production-reports/playwright"
+      - name: Summarize production deployment
+        if: always()
+        env:
+          APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+          DEPLOYMENT_ID: ${{ steps.render.outputs.deployment-id }}
+          PREVIOUS_DEPLOYMENT_ID: ${{ steps.render.outputs.previous-deployment-id }}
+          RENDER_RESULT: ${{ steps.render.outcome }}
+          HTTP_RESULT: ${{ steps.http-smoke.outcome }}
+          BROWSER_RESULT: ${{ steps.browser-smoke.outcome }}
+        run: |
+          {
+            printf '### Production deployment\n\n'
+            printf -- '- URL: %s\n- Commit: %s\n- Image: %s\n' "$APP_BASE_URL" "$GIT_COMMIT" "$IMAGE_REFERENCE"
+            printf -- '- Deployment: %s (%s)\n- HTTP smoke: %s\n- Browser smoke: %s\n' \
+              "${DEPLOYMENT_ID:-unavailable}" "$RENDER_RESULT" "$HTTP_RESULT" "$BROWSER_RESULT"
+            printf -- '- Previously live deployment: %s\n' "${PREVIOUS_DEPLOYMENT_ID:-unavailable}"
+            printf '\n[Rollback procedure](%s/%s/blob/%s/docs/rollback.md)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GIT_COMMIT"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload production smoke reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-reports-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-reports
+          if-no-files-found: ignore
+          retention-days: 14
