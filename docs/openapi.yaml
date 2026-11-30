@@ -1,0 +1,70 @@
+openapi: 3.1.0
+info:
+  title: Personal Webpage API
+  version: 0.1.0
+  description: >-
+    Health and build metadata endpoints for the personal webpage application.
+    Other /api paths return a JSON 404 response.
+servers:
+  - url: /api/v1
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: Check application health
+      responses:
+        '200':
+          description: The application is responding.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: Health information is not cacheable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /version:
+    get:
+      operationId: getVersion
+      summary: Read application build and environment metadata
+      responses:
+        '200':
+          description: Application version and environment metadata.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: Build metadata is not cacheable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionResponse'
+components:
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status, service]
+      properties:
+        status:
+          type: string
+          const: ok
+        service:
+          type: string
+          const: personal-webpage
+    VersionResponse:
+      type: object
+      additionalProperties: false
+      required: [service, version, environment, commit]
+      properties:
+        service:
+          type: string
+          const: personal-webpage
+        version:
+          type: string
+        environment:
+          type: string
+          enum: [local, development, production, test]
+        commit:
+          type: string

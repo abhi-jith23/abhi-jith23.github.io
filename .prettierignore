@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+index.html
+CNAME
+resume.pdf
+fonts/
+img/
+unmarked/
+tests/visual/baselines/

@@ -1,0 +1,376 @@
+name: CI/CD
+
+on:
+  push:
+    branches: ['feature/**', 'fix/**', dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE_REPOSITORY: ghcr.io/abhi-jith23/personal-webpage
+
+jobs:
+  quality:
+    name: Test and scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      image-id: ${{ steps.image.outputs.id }}
+      app-version: ${{ steps.image.outputs.version }}
+    env:
+      CI_IMAGE: personal-webpage-ci:${{ github.sha }}
+      GIT_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install locked dependencies
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-reports"
+          npm ci --no-audit
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high --json > "$RUNNER_TEMP/ci-reports/npm-audit.json"
+      - name: Check formatting, lint and types
+        run: |
+          npm run format:check
+          npm run lint
+          npm run typecheck
+      - name: Run unit and HTTP integration tests with coverage
+        run: |
+          npm run test:coverage -- --reporter=default --reporter=junit \
+            --outputFile.junit="$RUNNER_TEMP/ci-reports/vitest.xml"
+          npm run test:automation | tee "$RUNNER_TEMP/ci-reports/automation.log"
+      - name: Build and verify website content
+        run: |
+          npm run build
+          git diff --exit-code 5eaa182f1c5bb1cd96f6fe2621bbfea6e76c34d8 -- index.html fonts img resume.pdf CNAME
+          npm run verify:content
+      - name: Install Chromium dependencies and the visual baseline browser
+        env:
+          CHROME_VERSION: 151.0.7922.169
+          CHROME_SHA256: 06218d7dcf218f7a0a54e5ce1115791b2257e6c66fcaf96a315248a42c417c65
+        run: |
+          npx playwright install-deps chromium
+          archive="$RUNNER_TEMP/chrome.zip"
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip" \
+            --output "$archive"
+          printf '%s  %s\n' "$CHROME_SHA256" "$archive" | sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP/visual-browser"
+          echo "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=$RUNNER_TEMP/visual-browser/chrome-linux64/chrome" >> "$GITHUB_ENV"
+      - name: Run browser, accessibility and visual tests
+        env:
+          PLAYWRIGHT_JUNIT_OUTPUT_FILE: ${{ runner.temp }}/ci-reports/playwright.xml
+        run: |
+          npx playwright test tests/e2e tests/visual --reporter=list,junit \
+            --output "$RUNNER_TEMP/ci-reports/playwright"
+      - name: Build Linux AMD64 image
+        id: image
+        run: |
+          export APP_VERSION
+          APP_VERSION="$(node -p 'require("./package.json").version')"
+          docker build --platform linux/amd64 --provenance=false --build-arg APP_VERSION --build-arg GIT_COMMIT \
+            --tag "$CI_IMAGE" .
+          image_id="$(docker image inspect "$CI_IMAGE" --format '{{.Id}}')"
+          test "$(docker image inspect "$image_id" --format '{{.Os}}/{{.Architecture}} {{.Config.User}}')" = 'linux/amd64 node'
+          {
+            echo "id=$image_id"
+            echo "version=$APP_VERSION"
+          } >> "$GITHUB_OUTPUT"
+      - name: Test the built container
+        env:
+          APP_ENV: development
+          IMAGE_ID: ${{ steps.image.outputs.id }}
+        run: |
+          docker run --detach --name personal-webpage-ci --stop-timeout 15 \
+            --publish 127.0.0.1:3000:3000 --env APP_ENV "$IMAGE_ID"
+          for _ in {1..30}; do
+            state="$(docker inspect personal-webpage-ci --format '{{.State.Status}} {{.State.Health.Status}}')"
+            case "$state" in
+              'running healthy') break ;;
+              'running starting') sleep 2 ;;
+              *) echo "Container failed to become healthy ($state)" >&2; exit 1 ;;
+            esac
+          done
+          test "$state" = 'running healthy'
+          node scripts/verify-container.mjs
+          docker exec personal-webpage-ci node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readdirSync } from "node:fs";
+            assert.equal(process.getuid(), 1000);
+            assert.deepEqual(readdirSync("/app").sort(), ["dist", "node_modules", "package.json"]);
+            assert.deepEqual(readdirSync("/app/dist").sort(), ["build-info.json", "public", "server"]);
+          '
+      - name: Scan the tested image
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.id }}
+          TRIVY_VERSION: 0.76.2
+          TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+        run: |
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_VERSION/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$TRIVY_SHA256" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
+          umask 077
+          "$RUNNER_TEMP/trivy" image --image-src docker --scanners vuln,secret \
+            --format json --output "$RUNNER_TEMP/trivy-raw.json" --timeout 6m "$IMAGE_ID"
+          jq 'del(.Results[]?.Secrets[]?.Match, .Results[]?.Secrets[]?.Code)' \
+            "$RUNNER_TEMP/trivy-raw.json" > "$RUNNER_TEMP/ci-reports/trivy.json"
+          rm "$RUNNER_TEMP/trivy-raw.json"
+          jq -e --arg image "$IMAGE_ID" '.Metadata.ImageID == $image' "$RUNNER_TEMP/ci-reports/trivy.json"
+          jq -e '
+            [.Results[]? | (.Secrets[]?), (.Vulnerabilities[]? |
+              select((.Severity == "HIGH" or .Severity == "CRITICAL") and ((.FixedVersion // "") != "")))]
+            | length == 0
+          ' "$RUNNER_TEMP/ci-reports/trivy.json"
+      - name: Export tested image for trusted publication
+        if: github.repository == 'abhi-jith23/abhi-jith23.github.io' && github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.id }}
+        run: |
+          test "$(docker image inspect "$CI_IMAGE" --format '{{.Id}}')" = "$IMAGE_ID"
+          docker save --output "$RUNNER_TEMP/release-image.tar" "$CI_IMAGE"
+          cd "$RUNNER_TEMP"
+          sha256sum release-image.tar > release-image.tar.sha256
+      - name: Upload tested image
+        if: github.repository == 'abhi-jith23/abhi-jith23.github.io' && github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-image
+          path: ${{ runner.temp }}/release-image.tar*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - name: Collect container logs and clean up
+        if: always()
+        run: |
+          if docker container inspect personal-webpage-ci >/dev/null 2>&1; then
+            docker stop personal-webpage-ci > /dev/null || true
+            docker logs personal-webpage-ci > "$RUNNER_TEMP/ci-reports/container.log" 2>&1 || true
+            docker rm -f personal-webpage-ci
+          fi
+      - name: Upload test, security and coverage reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-reports-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ci-reports
+            coverage
+          if-no-files-found: ignore
+          retention-days: 14
+
+  codeql:
+    name: CodeQL
+    if: vars.CODEQL_USE_DEFAULT_SETUP != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: javascript-typescript
+          build-mode: none
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          output: ${{ runner.temp }}/codeql
+      - name: Block high-severity CodeQL findings
+        run: |
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP/codeql"/*.sarif)
+          test "${#reports[@]}" -gt 0
+          jq -e -s '
+            [.[] | .runs[] as $run | $run.results[]? as $result | $run.tool.driver.rules[]? |
+              select(.id == $result.ruleId and ((.properties["security-severity"] // "0" | tonumber) >= 7))]
+            | length == 0
+          ' "${reports[@]}"
+
+  publish:
+    name: Publish tested image
+    needs: [quality, codeql]
+    if: >-
+      !cancelled() && github.repository == 'abhi-jith23/abhi-jith23.github.io' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/dev' &&
+      needs.quality.result == 'success' &&
+      (needs.codeql.result == 'success' ||
+        (vars.CODEQL_USE_DEFAULT_SETUP == 'true' && needs.codeql.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image-reference: ${{ steps.publish.outputs.reference }}
+      image-digest: ${{ steps.publish.outputs.digest }}
+      app-version: ${{ needs.quality.outputs.app-version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tested-image
+          path: ${{ runner.temp }}/image
+      - name: Validate and load the tested archive
+        working-directory: ${{ runner.temp }}/image
+        env:
+          IMAGE_ID: ${{ needs.quality.outputs.image-id }}
+          APP_VERSION: ${{ needs.quality.outputs.app-version }}
+        run: |
+          sha256sum --check release-image.tar.sha256
+          docker load --input release-image.tar
+          test "$(docker image inspect "personal-webpage-ci:$GITHUB_SHA" --format '{{.Id}}')" = "$IMAGE_ID"
+          test "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+          test "$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$APP_VERSION"
+      - name: Push commit tag and verify the immutable image
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_ID: ${{ needs.quality.outputs.image-id }}
+          APP_VERSION: ${{ needs.quality.outputs.app-version }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          tag="$IMAGE_REPOSITORY:$GITHUB_SHA"
+          docker tag "$IMAGE_ID" "$tag"
+          docker push --platform linux/amd64 "$tag" | tee "$RUNNER_TEMP/docker-push.log"
+          digest="$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/docker-push.log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          reference="$IMAGE_REPOSITORY@$digest"
+          test "$(docker buildx imagetools inspect --raw "$reference" | jq -er '.config.digest')" = "$IMAGE_ID"
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg runId "$GITHUB_RUN_ID" \
+            --arg sourceCommit "$GITHUB_SHA" --arg appVersion "$APP_VERSION" \
+            --arg imageDigest "$digest" --arg imageReference "$reference" --arg imageId "$IMAGE_ID" \
+            '$ARGS.named' > "$RUNNER_TEMP/release-candidate.json"
+          {
+            echo "reference=$reference"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+          printf '### Published release candidate\n\n%s\n' "$reference" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/release-candidate.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+
+  deploy-development:
+    name: Deploy and verify development
+    needs: publish
+    if: >-
+      github.repository == 'abhi-jith23/abhi-jith23.github.io' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/dev' &&
+      vars.DEV_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: development
+    concurrency:
+      group: render-development
+      cancel-in-progress: false
+    env:
+      APP_ENV: development
+      GIT_COMMIT: ${{ github.sha }}
+      IMAGE_REFERENCE: ${{ needs.publish.outputs.image-reference }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Prepare browser smoke tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/development-reports"
+          npm ci --no-audit
+          npx playwright install --with-deps chromium
+      - name: Deploy immutable image to Render
+        id: render
+        env:
+          APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+        run: node scripts/deploy-render.mjs
+      - name: Verify deployed website and REST API
+        id: http-smoke
+        env:
+          APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+        run: |
+          # The child shell expands APP_BASE_URL while it retries.
+          # shellcheck disable=SC2016
+          timeout 3m bash -c 'until node scripts/verify-container.mjs "$APP_BASE_URL"; do sleep 10; done' \
+            2>&1 | tee "$RUNNER_TEMP/development-reports/http-smoke.log"
+      - name: Run deployed browser smoke tests
+        id: browser-smoke
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ vars.APP_BASE_URL }}
+          PLAYWRIGHT_JUNIT_OUTPUT_FILE: ${{ runner.temp }}/development-reports/playwright.xml
+        run: |
+          npx playwright test tests/e2e --reporter=list,junit \
+            --output "$RUNNER_TEMP/development-reports/playwright"
+      - name: Record verified development release
+        env:
+          APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+          DEPLOYMENT_ID: ${{ steps.render.outputs.deployment-id }}
+          SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          IMAGE_DIGEST: ${{ needs.publish.outputs.image-digest }}
+          APP_VERSION: ${{ needs.publish.outputs.app-version }}
+        run: |
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg runId "$GITHUB_RUN_ID" \
+            --arg sourceCommit "$GITHUB_SHA" --arg appVersion "$APP_VERSION" \
+            --arg imageDigest "$IMAGE_DIGEST" --arg imageReference "$IMAGE_REFERENCE" \
+            --arg deploymentId "$DEPLOYMENT_ID" --arg serviceId "$SERVICE_ID" \
+            --arg environmentUrl "$APP_BASE_URL" \
+            '$ARGS.named + {environment:"development", httpSmoke:"success", browserSmoke:"success"}' \
+            > "$RUNNER_TEMP/development-deployment.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: development-deployment
+          path: ${{ runner.temp }}/development-deployment.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Summarize development deployment
+        if: always()
+        env:
+          APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+          DEPLOYMENT_ID: ${{ steps.render.outputs.deployment-id }}
+          PREVIOUS_DEPLOYMENT_ID: ${{ steps.render.outputs.previous-deployment-id }}
+          RENDER_RESULT: ${{ steps.render.outcome }}
+          HTTP_RESULT: ${{ steps.http-smoke.outcome }}
+          BROWSER_RESULT: ${{ steps.browser-smoke.outcome }}
+        run: |
+          {
+            printf '### Development deployment\n\n'
+            printf -- '- URL: %s\n- Commit: %s\n- Image: %s\n' "$APP_BASE_URL" "$GITHUB_SHA" "$IMAGE_REFERENCE"
+            printf -- '- Deployment: %s (%s)\n- HTTP smoke: %s\n- Browser smoke: %s\n' \
+              "${DEPLOYMENT_ID:-unavailable}" "$RENDER_RESULT" "$HTTP_RESULT" "$BROWSER_RESULT"
+            printf -- '- Previously live deployment: %s\n' "${PREVIOUS_DEPLOYMENT_ID:-unavailable}"
+            printf '\n[Rollback procedure](%s/%s/blob/%s/docs/rollback.md)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload development smoke reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: development-reports-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/development-reports
+          if-no-files-found: ignore
+          retention-days: 14

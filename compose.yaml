@@ -1,0 +1,18 @@
+services:
+  webpage:
+    image: personal-webpage:local
+    platform: linux/amd64
+    build:
+      context: .
+      args:
+        APP_VERSION: ${APP_VERSION:-}
+        GIT_COMMIT: ${GIT_COMMIT:-}
+    environment:
+      APP_ENV: local
+    ports:
+      - '127.0.0.1:3000:3000'
+    restart: 'on-failure:3'
+    stop_grace_period: 15s
+    # Use the Dockerfile's Node health probe.
+    healthcheck:
+      interval: 5s

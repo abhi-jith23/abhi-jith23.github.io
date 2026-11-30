@@ -1,0 +1,54 @@
+{
+  "name": "personal-webpage",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24 <25",
+    "npm": ">=10"
+  },
+  "scripts": {
+    "dev": "npm run build:frontend && npm run build:metadata && node --env-file-if-exists=.env node_modules/tsx/dist/cli.mjs watch src/server/server.ts",
+    "build:frontend": "node scripts/build-frontend.mjs",
+    "build:metadata": "node scripts/write-build-metadata.mjs",
+    "build:server": "tsc --project tsconfig.json",
+    "build": "npm run build:frontend && npm run build:server && npm run build:metadata",
+    "start": "node dist/server/server.js",
+    "lint": "eslint .",
+    "format": "prettier --write \"src/server/**/*.ts\" \"scripts/**/*.mjs\" \"tests/**/*.{ts,mjs,md,json,css}\" \"*.config.{mjs,ts}\" \"tsconfig*.json\" \".github/**/*.yml\" package.json .prettierrc.json",
+    "format:check": "prettier --check \"src/server/**/*.ts\" \"scripts/**/*.mjs\" \"tests/**/*.{ts,mjs,md,json,css}\" \"*.config.{mjs,ts}\" \"tsconfig*.json\" \".github/**/*.yml\" package.json .prettierrc.json",
+    "typecheck": "tsc --noEmit --project tsconfig.json && tsc --noEmit --project tsconfig.test.json",
+    "test:unit": "vitest run --config vitest.config.ts tests/unit",
+    "test:integration": "npm run build:frontend && vitest run --config vitest.config.ts tests/integration",
+    "test:e2e": "npm run build && playwright test --config playwright.config.ts tests/e2e",
+    "test:visual": "npm run build && playwright test --config playwright.config.ts tests/visual",
+    "test:coverage": "npm run build:frontend && vitest run --coverage --config vitest.config.ts",
+    "test:automation": "node --test --test-isolation=none tests/automation/*.test.mjs",
+    "verify:content": "node scripts/verify-content.mjs",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test:coverage && npm run test:automation && npm run test:e2e && npm run test:visual && npm run verify:content"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "helmet": "^8.3.0",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.13.0",
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.65.1",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.19.4",
+    "@types/supertest": "^7.2.1",
+    "@vitest/coverage-v8": "^4.1.12",
+    "eslint": "^10.16.0",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1",
+    "supertest": "^7.3.2",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^4.1.12"
+  }
+}

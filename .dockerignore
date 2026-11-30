@@ -1,0 +1,27 @@
+# Allow only inputs used by the Dockerfile.
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!index.html
+!resume.pdf
+!fonts/
+!fonts/ArchivoBlack-Regular.ttf
+!fonts/InstrumentSerif-Italic.ttf
+!fonts/InstrumentSerif-Regular.ttf
+!fonts/Inter-VariableFont_opsz,wght.ttf
+!img/
+!img/profile_picture.png
+!scripts/
+!scripts/build-frontend.mjs
+!scripts/public-files.mjs
+!scripts/verify-content.mjs
+!scripts/write-build-metadata.mjs
+!src/
+!src/server/
+!src/server/app.ts
+!src/server/server.ts
+!src/server/config/env.ts
+!src/server/middleware/errors.ts
+!src/server/routes/api.ts
+!src/server/utils/logger.ts
